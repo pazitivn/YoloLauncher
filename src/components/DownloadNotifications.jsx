@@ -110,9 +110,10 @@ export function DownloadProvider({ children }) {
         ...prev,
         [pmcId]: { ...prev[pmcId], done: true, error: String(e) },
       }));
+      throw e;
+    } finally {
+      unlisten();
     }
-
-    unlisten.then(fn => fn());
   }, []);
 
   const startPmcInstallAndWait = useCallback(async () => {

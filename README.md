@@ -6,14 +6,14 @@
 
 **Modern open-source Minecraft launcher / Современный Minecraft-лаунчер с открытым исходным кодом**
 
-[![Version](https://img.shields.io/badge/version-0.9.0--beta-blueviolet?style=for-the-badge)](https://github.com/pazitivn/YoloLauncher/releases)
+[![Version](https://img.shields.io/badge/version-0.9.1--beta-blueviolet?style=for-the-badge)](https://github.com/pazitivn/YoloLauncher/releases)
 [![License](https://img.shields.io/badge/license-MIT-green?style=for-the-badge)](LICENSE)
 [![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11-blue?style=for-the-badge&logo=windows)](https://github.com/pazitivn/YoloLauncher/releases)
 [![Built with Tauri](https://img.shields.io/badge/built%20with-Tauri%202-orange?style=for-the-badge&logo=tauri)](https://tauri.app)
 
 **🌐 Language / Язык:** [English](#-english) | [Русский](#-русский)
 
-[📦 Download / Скачать](https://github.com/pazitivn/YoloLauncher/releases/latest) · [🐛 Report Bug](https://github.com/pazitivn/YoloLauncher/issues)
+[📦 Download / Скачать](https://github.com/pazitivn/YoloLauncher/releases) · [🐛 Report Bug](https://github.com/pazitivn/YoloLauncher/issues)
 
 </div>
 
@@ -76,7 +76,7 @@
 
 > **Windows 10 / 11 (x64)** — other platforms are not supported at the moment
 
-1. Go to the [**Releases**](https://github.com/pazitivn/YoloLauncher/releases/latest) page
+1. Go to the [**Releases**](https://github.com/pazitivn/YoloLauncher/releases) page
 2. Download `YoloLauncher_*_x64-setup.exe`
 3. Run the installer and follow the instructions
 
@@ -192,7 +192,7 @@ Pull requests are welcome. For major changes, please open an Issue first.
 
 > **Windows 10 / 11 (x64)** — другие платформы не поддерживаются в данный момент
 
-1. Перейди на страницу [**Releases**](https://github.com/pazitivn/YoloLauncher/releases/latest)
+1. Перейди на страницу [**Releases**](https://github.com/pazitivn/YoloLauncher/releases)
 2. Скачай `YoloLauncher_*_x64-setup.exe`
 3. Запусти установщик и следуй инструкции
 

@@ -1,6 +1,8 @@
 // python.rs - Embedded Python + PortableMC setup and management
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
 use tauri::{AppHandle, Emitter};
+use tokio::process::Command;
 use crate::paths::get_yololauncher_dir;
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -33,41 +35,52 @@ fn emit(app: &AppHandle, stage: &str, percent: f32, done: bool, error: Option<St
     });
 }
 
-/// Returns the python executable to use for portablemc, or None if not available.
-pub fn find_python_for_portablemc() -> Option<PathBuf> {
-    // 1. Our bundled python (with portablemc installed)
-    let bundled = get_bundled_python_exe();
-    if bundled.exists() {
-        // Quick check that portablemc module is importable
-        if std::process::Command::new(&bundled)
-            .args(["-c", "import portablemc"])
-            .output()
-            .map(|o| o.status.success())
-            .unwrap_or(false)
-        {
-            return Some(bundled);
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PmcCli {
+    V4,
+    V5,
+}
+
+pub fn portablemc_command(python: &Path) -> Command {
+    let mut cmd = Command::new(python);
+    cmd.args(["-X", "utf8", "-u", "-m", "portablemc"])
+        .stdin(std::process::Stdio::null());
+    #[cfg(target_os = "windows")]
+    cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
+    cmd
+}
+
+// An import alone succeeds even when the v5 native CLI cannot load.
+// Probe the command we actually use; v4 has no --version flag.
+async fn probe_cli(python: &Path) -> Option<PmcCli> {
+    let mut cmd = portablemc_command(python);
+    cmd.args(["start", "--help"]).kill_on_drop(true);
+    let output = tokio::time::timeout(Duration::from_secs(10), cmd.output())
+        .await.ok()?.ok()?;
+    if !output.status.success() { return None; }
+    let help = String::from_utf8_lossy(&output.stdout);
+    if help.contains("--mc-dir") && help.contains("--jvm-arg ") {
+        Some(PmcCli::V5)
+    } else if help.contains("--jvm-args") {
+        Some(PmcCli::V4)
+    } else {
+        None
+    }
+}
+
+pub async fn find_python_for_portablemc() -> Option<(PathBuf, PmcCli)> {
+    for python in [get_bundled_python_exe(), "python".into(), "python3".into(), "py".into()] {
+        if let Some(cli) = probe_cli(&python).await {
+            return Some((python, cli));
         }
     }
-
-    // 2. System python with portablemc
-    for candidate in &["python", "python3", "py"] {
-        if std::process::Command::new(candidate)
-            .args(["-c", "import portablemc"])
-            .output()
-            .map(|o| o.status.success())
-            .unwrap_or(false)
-        {
-            return Some(PathBuf::from(candidate));
-        }
-    }
-
     None
 }
 
 /// Check if portablemc is ready (fast check, no download)
 #[tauri::command]
 pub async fn check_portablemc() -> Result<bool, String> {
-    Ok(find_python_for_portablemc().is_some())
+    Ok(find_python_for_portablemc().await.is_some())
 }
 
 /// Download Python embeddable, install pip, install portablemc.
@@ -75,7 +88,7 @@ pub async fn check_portablemc() -> Result<bool, String> {
 #[tauri::command]
 pub async fn setup_portablemc(app: AppHandle) -> Result<(), String> {
     // Fast path: already installed
-    if find_python_for_portablemc().is_some() {
+    if find_python_for_portablemc().await.is_some() {
         emit(&app, "PortableMC already ready!", 100.0, true, None);
         return Ok(());
     }
@@ -178,24 +191,20 @@ pub async fn setup_portablemc(app: AppHandle) -> Result<(), String> {
     }
 
     // ── Step 3: Install portablemc ────────────────────────────────────────────
-    // Check if already installed
-    let pmc_ready = tokio::process::Command::new(&python_exe)
-        .args(["-c", "import portablemc"])
-        .output().await
-        .map(|o| o.status.success())
-        .unwrap_or(false);
-
-    if !pmc_ready {
+    if probe_cli(&python_exe).await.is_none() {
         emit(&app, "Installing PortableMC…", 65.0, false, None);
 
         let result = tokio::process::Command::new(&python_exe)
-            .args(["-m", "pip", "install", "--upgrade", "portablemc"])
+            .args(["-m", "pip", "install", "--force-reinstall", "portablemc==5.0.6"])
             .output().await
             .map_err(|e| format!("portablemc install failed: {}", e))?;
 
         if !result.status.success() {
             let err = String::from_utf8_lossy(&result.stderr).to_string();
             return Err(format!("Failed to install portablemc:\n{}", err));
+        }
+        if probe_cli(&python_exe).await.is_none() {
+            return Err("PortableMC was installed but its command line could not start.".into());
         }
     }
 

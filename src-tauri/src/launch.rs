@@ -8,20 +8,20 @@
 //      On crash (non-zero exit): emit instance-crashed so frontend opens logs
 
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
+use std::fs::File;
+use std::io::Write;
+use std::path::Path;
+use std::process::Stdio;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use tauri::{AppHandle, Emitter, Manager};
-use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
 use tokio::process::Command;
-#[cfg(target_os = "windows")]
-use std::process::Stdio;
-
-#[cfg(target_os = "windows")]
-const CREATE_NO_WINDOW: u32 = 0x08000000;
 
 use crate::accounts::Account;
 use crate::paths::{get_minecraft_dir, get_instance_dir};
-use crate::python::find_python_for_portablemc;
+use crate::python::{find_python_for_portablemc, portablemc_command, PmcCli};
 use crate::tray;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -42,13 +42,19 @@ pub struct InstanceStartedPayload {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GameLogEntry {
+    pub seq: u64,
     pub launch_id: String,
     pub instance_id: String,
     pub instance_name: String,
     pub level: String,
     pub message: String,
     pub timestamp: String,
+    // Only the final entry carries a result, including when spawning failed.
+    pub crashed: Option<bool>,
 }
+
+static LOG_SEQ: AtomicU64 = AtomicU64::new(1);
+const MAX_LOG_LINES: usize = 10_000;
 
 lazy_static::lazy_static! {
     static ref RUNNING_INSTANCES: Arc<Mutex<HashMap<String, RunningInstance>>> =
@@ -56,21 +62,95 @@ lazy_static::lazy_static! {
     /// Log buffer: launch_id → list of log entries.
     /// Always populated alongside `game-log` events so the console window
     /// can fetch historical logs when it opens after launch.
-    static ref LOG_BUFFER: Arc<Mutex<HashMap<String, Vec<GameLogEntry>>>> =
-        Arc::new(Mutex::new(HashMap::new()));
+    static ref LOG_BUFFER: Mutex<HashMap<String, VecDeque<GameLogEntry>>> =
+        Mutex::new(HashMap::new());
 }
 
-/// Emit a game-log event to the frontend AND buffer it for late-opening console.
-fn emit_buffered_log(app: &AppHandle, entry: GameLogEntry) {
-    let _ = app.emit("game-log", &entry);
-    let mut buf = LOG_BUFFER.lock().unwrap();
-    buf.entry(entry.launch_id.clone()).or_default().push(entry);
+struct LaunchLog {
+    app: AppHandle,
+    session: InstanceStartedPayload,
+    file: Option<File>,
+}
+
+fn classify_output(line: &str) -> (&'static str, bool) {
+    let fatal = line.contains("FATAL") || line.contains("Traceback (most recent call last)")
+        || line.contains("Crash report saved to:") || line.contains("Error occurred during initialization of VM")
+        || line.contains("Could not create the Java Virtual Machine");
+    let level = if fatal || line.contains("ERROR") || line.starts_with("error:")
+        || line.contains("[ ERRO ]") || line.contains("[FAILED]") {
+        "error"
+    } else if line.contains("WARN") {
+        // Mods can mention ClassNotFoundException in a non-fatal [WARN] message.
+        "warn"
+    } else if line.contains("Exception") {
+        "error"
+    } else {
+        "info"
+    };
+    (level, fatal)
+}
+
+impl LaunchLog {
+    fn write(&self, level: &str, message: impl Into<String>, crashed: Option<bool>) {
+        let entry = GameLogEntry {
+            seq: LOG_SEQ.fetch_add(1, Ordering::Relaxed),
+            launch_id: self.session.launch_id.clone(),
+            instance_id: self.session.instance_id.clone(),
+            instance_name: self.session.instance_name.clone(),
+            level: level.into(),
+            message: message.into(),
+            timestamp: chrono::Utc::now().to_rfc3339(),
+            crashed,
+        };
+        if let Some(mut file) = self.file.as_ref() {
+            let _ = writeln!(file, "[{}] [{}] {}", entry.timestamp, level, entry.message);
+        }
+        // Store before emitting so a newly opened WebView cannot miss an entry.
+        {
+            let mut buf = LOG_BUFFER.lock().unwrap();
+            let logs = buf.entry(entry.launch_id.clone()).or_default();
+            if logs.len() >= MAX_LOG_LINES { logs.pop_front(); }
+            logs.push_back(entry.clone());
+        }
+        let _ = self.app.emit("game-log", &entry);
+    }
+
+    fn fail(&self, message: String) -> String {
+        self.write("error", &message, Some(true));
+        let _ = self.app.emit("instance-crashed", &self.session);
+        message
+    }
+
+    async fn read_stream(&self, stream: impl AsyncRead + Unpin) -> bool {
+        let mut reader = BufReader::new(stream);
+        let mut bytes = Vec::new();
+        let mut crashed = false;
+        loop {
+            bytes.clear();
+            match reader.read_until(b'\n', &mut bytes).await {
+                Ok(0) => break,
+                Ok(_) => {}
+                Err(e) => {
+                    self.write("warn", format!("Cannot read process output: {e}"), None);
+                    break;
+                }
+            }
+            // Some Windows tools emit non-UTF-8 diagnostics. Keep reading after them.
+            let text = String::from_utf8_lossy(&bytes);
+            let line = text.trim_end_matches(['\r', '\n']);
+            if line.is_empty() { continue; }
+            let (level, fatal) = classify_output(line);
+            crashed |= fatal;
+            self.write(level, line, None);
+        }
+        crashed
+    }
 }
 
 /// Return all buffered game logs, grouped by launch_id.
 /// Called by the console window on mount to receive logs emitted before it opened.
 #[tauri::command]
-pub async fn get_buffered_logs() -> Result<HashMap<String, Vec<GameLogEntry>>, String> {
+pub async fn get_buffered_logs() -> Result<HashMap<String, VecDeque<GameLogEntry>>, String> {
     let buf = LOG_BUFFER.lock().unwrap();
     Ok(buf.clone())
 }
@@ -86,7 +166,7 @@ pub async fn clear_buffered_logs(launch_id: String) -> Result<(), String> {
 
 /// Build the version spec for portablemc:
 ///   vanilla  → "1.21.5"
-///   fabric   → "fabric:1.21.5"  or "fabric:0.16.5:1.21.5" if loader_version given
+///   fabric   → "fabric:1.21.5"  or "fabric:1.21.5:0.16.5" if loader_version given
 ///   quilt    → "quilt:1.21.5"
 ///   forge    → "forge:1.21.5"
 ///   neoforge → "neoforge:1.21.5"
@@ -114,6 +194,32 @@ fn build_version_spec(mc_version: &str, loader: &str, loader_version: Option<&st
             mc_version.to_string()
         }
     }
+}
+
+// PortableMC 5 moved the instance directory into `start` and takes separate
+// JVM arguments. Keep each argument intact (notably -javaagent paths with spaces).
+fn start_command(
+    python: &Path,
+    cli: PmcCli,
+    main_dir: &Path,
+    game_dir: &Path,
+    jvm_args: &[String],
+) -> Command {
+    let mut cmd = portablemc_command(python);
+    cmd.current_dir(game_dir).arg("--main-dir").arg(main_dir);
+    match cli {
+        PmcCli::V4 => {
+            cmd.arg("--work-dir").arg(game_dir).arg("start");
+            cmd.arg("--jvm-args").arg(jvm_args.join(" "));
+        }
+        PmcCli::V5 => {
+            cmd.arg("start").arg("--mc-dir").arg(game_dir);
+            for arg in jvm_args {
+                cmd.arg(format!("--jvm-arg={arg}"));
+            }
+        }
+    }
+    cmd
 }
 
 #[tauri::command]
@@ -151,20 +257,6 @@ pub async fn launch_instance(
     // Whether to open the console log window after launch
     open_console: Option<bool>,
 ) -> Result<(), String> {
-    // Update last_played date
-    {
-        let mut data = crate::instances::load_instances();
-        if let Some(inst) = data.instances.iter_mut().find(|i| i.id == instance_id) {
-            inst.last_played = Some(chrono::Utc::now().to_rfc3339());
-            crate::instances::save_instances(&data);
-        }
-    }
-
-    // Find Python with portablemc
-    let python = find_python_for_portablemc().ok_or_else(|| {
-        "PortableMC is not installed. Go to Settings → Install PortableMC first.".to_string()
-    })?;
-
     // Normalise loader name (Rust enum serialises as lowercase)
     let loader_name = loader.as_deref().unwrap_or("vanilla").to_lowercase();
     let loader_name = loader_name.trim();
@@ -177,21 +269,47 @@ pub async fn launch_instance(
 
     let mc_dir = get_minecraft_dir();
     let game_dir = get_instance_dir(&instance_name, custom_path.as_deref());
+    let mut log = LaunchLog {
+        app: app.clone(),
+        session: InstanceStartedPayload {
+            launch_id: uuid::Uuid::new_v4().to_string(),
+            instance_id: instance_id.clone(),
+            instance_name: instance_name.clone(),
+        },
+        file: None,
+    };
 
-    // Create instance directory (and mods/ for modded)
-    tokio::fs::create_dir_all(&game_dir).await.map_err(|e| e.to_string())?;
+    tokio::fs::create_dir_all(&game_dir).await
+        .map_err(|e| log.fail(format!("Cannot create game directory {}: {e}", game_dir.display())))?;
+    let logs_dir = game_dir.join("logs");
+    match std::fs::create_dir_all(&logs_dir).and_then(|_| File::create(logs_dir.join("yololauncher.log"))) {
+        Ok(file) => log.file = Some(file),
+        Err(e) => log.write("warn", format!("Cannot save launcher log: {e}"), None),
+    }
+    log.write("info", format!("[YoloLauncher] {instance_name} — {version_spec}, {memory_mb} MB"), None);
+    if open_console.unwrap_or(false) {
+        let _ = app.emit("open-console", &instance_id);
+    }
+    let (python, cli) = find_python_for_portablemc().await.ok_or_else(|| {
+        log.fail("PortableMC CLI unavailable. Install PortableMC in Settings.".into())
+    })?;
+    log.write("info", format!("[YoloLauncher] PortableMC {cli:?}, Python: {}", python.display()), None);
     if loader_name != "vanilla" {
         let _ = tokio::fs::create_dir_all(game_dir.join("mods")).await;
     }
 
     // Build JVM args
-    let mut jvm_args = format!(
-        "-Xmx{mem}m -Xms{half}m -XX:+UseG1GC -XX:+UnlockExperimentalVMOptions \
-         -XX:G1NewSizePercent=20 -XX:G1ReservePercent=20 -XX:MaxGCPauseMillis=50 \
-         -XX:G1HeapRegionSize=32M -Dfml.ignoreInvalidMinecraftCertificates=true",
-        mem = memory_mb,
-        half = memory_mb / 2,
-    );
+    let mut jvm_args = vec![
+        format!("-Xmx{memory_mb}m"),
+        format!("-Xms{}m", memory_mb / 2),
+        "-XX:+UseG1GC".into(),
+        "-XX:+UnlockExperimentalVMOptions".into(),
+        "-XX:G1NewSizePercent=20".into(),
+        "-XX:G1ReservePercent=20".into(),
+        "-XX:MaxGCPauseMillis=50".into(),
+        "-XX:G1HeapRegionSize=32M".into(),
+        "-Dfml.ignoreInvalidMinecraftCertificates=true".into(),
+    ];
 
     if let Some(ref main_service) = account.main_skin_service {
         if !main_service.is_empty() {
@@ -199,246 +317,140 @@ pub async fn launch_instance(
                 Ok(jar_path) => {
                     if let Ok(port) = crate::skins::start_skin_server().await {
                         let jar_path_str = jar_path.to_string_lossy().replace("\\", "/");
-                        // Do not quote the argument; PortableMC's parsing leaves literal quotes, causing Java to mistake it for a main class
-                        let agent_arg = format!(
-                            "-javaagent:{}={}",
-                            jar_path_str,
-                            format!("http://127.0.0.1:{}/", port)
-                        );
-                        jvm_args = format!("{} {}", jvm_args, agent_arg);
-                        eprintln!("[launch] Configured skin javaagent: {}", agent_arg);
+                        jvm_args.push(format!("-javaagent:{jar_path_str}=http://127.0.0.1:{port}/"));
                     }
                 }
                 Err(e) => {
-                    eprintln!("[launch] Failed to download authlib-injector: {}", e);
+                    log.write("warn", format!("Failed to download authlib-injector: {e}"), None);
                 }
             }
         }
     }
 
+    let mut cmd = start_command(&python, cli, &mc_dir, &game_dir, &jvm_args);
+    cmd.arg("-u").arg(&account.username).arg("-i").arg(&account.uuid);
+    if let Some(java) = java_path.filter(|s| !s.is_empty()) {
+        cmd.arg("--jvm").arg(java);
+    }
+    cmd.arg(version_spec);
 
-    // Assemble portablemc arguments
-    // Global flags (--main-dir, --work-dir) MUST come before the subcommand `start`.
-    // Offline auth uses -u (username) and -i (uuid) — there is no --auth-offline flag.
-    let mut args: Vec<String> = vec![
-        "-m".into(),
-        "portablemc".into(),
-        "--main-dir".into(),
-        mc_dir.to_string_lossy().into_owned(),
-        "--work-dir".into(),
-        game_dir.to_string_lossy().into_owned(),
-        "start".into(),
-        "-u".into(),
-        account.username.clone(),
-        "-i".into(),
-        account.uuid.clone(),
-        "--jvm-args".into(),
-        jvm_args,
-    ];
+    let behavior = launch_behavior.as_deref().unwrap_or("hide");
+    let detach = behavior == "close" && !open_console.unwrap_or(false);
+    if detach {
+        // A detached child cannot keep writing to pipes owned by a closed launcher.
+        let output = || log.file.as_ref().and_then(|file| file.try_clone().ok())
+            .map(Stdio::from).unwrap_or_else(Stdio::null);
+        cmd.stdout(output()).stderr(output());
+    } else {
+        cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    }
 
-    // Custom JVM executable
-    if let Some(ref java) = java_path {
-        if !java.is_empty() {
-            args.push("--jvm".into());
-            args.push(java.clone());
+    // Spawn before acknowledging launch or changing window/tray state.
+    let mut child = cmd.spawn().map_err(|e| log.fail(format!("Cannot start PortableMC: {e}")))?;
+    let mut data = crate::instances::load_instances();
+    if let Some(inst) = data.instances.iter_mut().find(|i| i.id == instance_id) {
+        inst.last_played = Some(chrono::Utc::now().to_rfc3339());
+        crate::instances::save_instances(&data);
+    }
+    if detach {
+        if let Some(win) = app.get_webview_window("main") {
+            let _ = win.close();
+        }
+        return Ok(());
+    }
+
+    let stdout = child.stdout.take().expect("piped stdout");
+    let stderr = child.stderr.take().expect("piped stderr");
+    let launch_id = log.session.launch_id.clone();
+    RUNNING_INSTANCES.lock().unwrap().insert(launch_id.clone(), RunningInstance {
+        launch_id: launch_id.clone(),
+        instance_id,
+        instance_name,
+        pid: child.id().unwrap_or(0),
+        started_at: chrono::Utc::now().to_rfc3339(),
+    });
+    let _ = app.emit("instance-started", &log.session);
+    let hide = matches!(behavior, "hide" | "close");
+    if hide {
+        tray::TRAY_STATE.lock().unwrap().hide_game_count += 1;
+        if let Some(win) = app.get_webview_window("main") {
+            let _ = win.hide();
         }
     }
-
-    let behavior = launch_behavior.unwrap_or_else(|| "hide".to_string());
-    let should_open_console = open_console.unwrap_or(false);
-
-    args.push(version_spec.clone());
-
-    eprintln!(
-        "[launch] python={} args={:?}",
-        python.display(), &args
-    );
-    eprintln!(
-        "[launch] account='{}' uuid='{}' version='{}'",
-        account.username, account.uuid, version_spec
-    );
-
-    // Notify frontend: open console if requested
-    if should_open_console {
-        let _ = app.emit("open-console", &instance_id);
-    }
-
-    // Apply launch behavior to window
-    if let Some(win) = app.get_webview_window("main") {
-        match behavior.as_str() {
-            "hide" => {
-                tray::TRAY_STATE.lock().unwrap().hide_game_count += 1;
-                let _ = win.hide();
-            }
-            "close" => {
-                let _ = win.close();
-                // Don't wait for child — just spawn and return
-                tokio::spawn(async move {
-                    let mut cmd = Command::new(&python);
-                    cmd.args(&args)
-                        .current_dir(&game_dir)
-                        .stdout(Stdio::null())
-                        .stderr(Stdio::null());
-                    #[cfg(target_os = "windows")]
-                    cmd.creation_flags(CREATE_NO_WINDOW);
-                    let _ = cmd.spawn();
-                });
-                return Ok(());
-            }
-            _ => {} // keep_open: do nothing
-        }
-    }
-
-    // Spawn the process (with pipes for logging)
-    let launch_id = uuid::Uuid::new_v4().to_string();
-    let launch_id_clone = launch_id.clone();
-    let app_clone = app.clone();
-    let instance_id_clone = instance_id.clone();
-    let instance_name_clone = instance_name.clone();
-    let behavior_clone = behavior.clone();
 
     tokio::spawn(async move {
-        let mut cmd = Command::new(&python);
-        cmd.args(&args)
-            .current_dir(&game_dir)
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-
-        #[cfg(target_os = "windows")]
-        cmd.creation_flags(CREATE_NO_WINDOW);
-
-        let mut child = match cmd.spawn() {
-            Ok(c) => c,
-            Err(e) => {
-                emit_buffered_log(&app_clone, GameLogEntry {
-                    launch_id: launch_id_clone.clone(),
-                    instance_id: instance_id_clone.clone(),
-                    instance_name: instance_name_clone.clone(),
-                    level: "error".into(),
-                    message: format!("Failed to spawn process: {}", e),
-                    timestamp: chrono::Utc::now().to_rfc3339(),
-                });
-                // Restore window on error
-                if let Some(win) = app_clone.get_webview_window("main") {
-                    let _ = win.show();
-                    let _ = win.set_focus();
-                }
-                return;
-            }
+        // Both pipes must reach EOF before we report a crash to the new WebView.
+        let (status, out_failed, err_failed) = tokio::join!(
+            child.wait(), log.read_stream(stdout), log.read_stream(stderr)
+        );
+        let (crashed, result) = match status {
+            Ok(s) => (
+                !s.success() || out_failed || err_failed,
+                format!("[YoloLauncher] PortableMC: {s}"),
+            ),
+            Err(e) => (true, format!("Failed to wait for PortableMC: {e}")),
         };
-
-        let pid = child.id().unwrap_or(0);
-        {
-            let mut map = RUNNING_INSTANCES.lock().unwrap();
-            map.insert(launch_id_clone.clone(), RunningInstance {
-                launch_id: launch_id_clone.clone(),
-                instance_id: instance_id_clone.clone(),
-                instance_name: instance_name_clone.clone(),
-                pid,
-                started_at: chrono::Utc::now().to_rfc3339(),
-            });
-        }
-        let payload = InstanceStartedPayload {
-            launch_id: launch_id_clone.clone(),
-            instance_id: instance_id_clone.clone(),
-            instance_name: instance_name_clone.clone(),
-        };
-        let _ = app_clone.emit("instance-started", &payload);
-
-        // Pipe stdout
-        if let Some(stdout) = child.stdout.take() {
-            let app2 = app_clone.clone();
-            let lid2 = launch_id_clone.clone();
-            let id2 = instance_id_clone.clone();
-            let name2 = instance_name_clone.clone();
-            let mut reader = BufReader::new(stdout).lines();
-            tokio::spawn(async move {
-                while let Ok(Some(line)) = reader.next_line().await {
-                    eprintln!("[MC stdout] {}", line);
-                    emit_buffered_log(&app2, GameLogEntry {
-                        launch_id: lid2.clone(),
-                        instance_id: id2.clone(),
-                        instance_name: name2.clone(),
-                        level: "info".into(),
-                        message: line,
-                        timestamp: chrono::Utc::now().to_rfc3339(),
-                    });
-                }
-            });
-        }
-
-        // Track if a crash-worthy error is detected
-        let crashed = Arc::new(Mutex::new(false));
-        let crashed_clone = crashed.clone();
-
-        // Pipe stderr
-        if let Some(stderr) = child.stderr.take() {
-            let app3 = app_clone.clone();
-            let lid3 = launch_id_clone.clone();
-            let id3 = instance_id_clone.clone();
-            let name3 = instance_name_clone.clone();
-            let mut reader = BufReader::new(stderr).lines();
-            tokio::spawn(async move {
-                while let Ok(Some(line)) = reader.next_line().await {
-                    eprintln!("[MC stderr] {}", line);
-                    let is_error = line.contains("ERROR") || line.contains("Exception")
-                        || line.contains("FATAL") || line.contains("Traceback")
-                        || line.contains("crash-reports");
-                    let level = if is_error {
-                        if let Ok(mut c) = crashed_clone.lock() { *c = true; }
-                        "error"
-                    } else if line.contains("WARN") {
-                        "warn"
-                    } else {
-                        "info"
-                    };
-                    emit_buffered_log(&app3, GameLogEntry {
-                        launch_id: lid3.clone(),
-                        instance_id: id3.clone(),
-                        instance_name: name3.clone(),
-                        level: level.into(),
-                        message: line,
-                        timestamp: chrono::Utc::now().to_rfc3339(),
-                    });
-                }
-            });
-        }
-
-        let status = child.wait().await;
-        let exit_code = status.map(|s| s.code().unwrap_or(-1)).unwrap_or(-1);
-        let did_crash = *crashed.lock().unwrap() || exit_code != 0;
-
-        {
-            let mut map = RUNNING_INSTANCES.lock().unwrap();
-            map.remove(&launch_id_clone);
-        }
-
-        let payload = InstanceStartedPayload {
-            launch_id: launch_id_clone.clone(),
-            instance_id: instance_id_clone.clone(),
-            instance_name: instance_name_clone.clone(),
-        };
-
-        let _ = app_clone.emit("instance-stopped", &payload);
-
-        // On crash, always open console and show window
-        if did_crash {
-            let _ = app_clone.emit("instance-crashed", &payload);
-        }
-
-        // Restore window after game exits (if we hid it)
-        if behavior_clone == "hide" {
-            let mut state = tray::TRAY_STATE.lock().unwrap();
-            state.hide_game_count = state.hide_game_count.saturating_sub(1);
-            if state.hide_game_count == 0 {
-                if let Some(win) = app_clone.get_webview_window("main") {
+        log.write(if crashed { "error" } else { "info" }, result, Some(crashed));
+        RUNNING_INSTANCES.lock().unwrap().remove(&launch_id);
+        let _ = app.emit("instance-stopped", &log.session);
+        if hide {
+            let restore = {
+                let mut state = tray::TRAY_STATE.lock().unwrap();
+                state.hide_game_count = state.hide_game_count.saturating_sub(1);
+                state.hide_game_count == 0
+            };
+            if restore {
+                if let Some(win) = app.get_webview_window("main") {
                     let _ = win.show();
                     let _ = win.set_focus();
                 }
             }
+        }
+        if crashed {
+            let _ = app.emit("instance-crashed", &log.session);
         }
     });
 
     Ok(())
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mod_warning_mentioning_an_exception_is_not_a_launch_error() {
+        let warning = "[21:02:18] [main] [WARN] Error loading class: EMFModelPart (java.lang.ClassNotFoundException)";
+        assert_eq!(classify_output(warning), ("warn", false));
+        assert_eq!(classify_output("[main/ERROR] java.lang.ClassNotFoundException"), ("error", false));
+        assert_eq!(classify_output("Could not create the Java Virtual Machine."), ("error", true));
+    }
+
+    fn args_for(cli: PmcCli) -> Vec<String> {
+        let cmd = start_command(
+            Path::new("python"),
+            cli,
+            Path::new("Minecraft"),
+            Path::new("My Pack"),
+            &["-Xmx2048m".into(), "-Xms1024m".into()],
+        );
+        cmd.as_std().get_args().skip_while(|a| *a != "--main-dir")
+            .map(|s| s.to_string_lossy().into_owned()).collect()
+    }
+
+    #[test]
+    fn v5_uses_start_scoped_directory_and_individual_jvm_flags() {
+        assert_eq!(args_for(PmcCli::V5), [
+            "--main-dir", "Minecraft", "start", "--mc-dir", "My Pack",
+            "--jvm-arg=-Xmx2048m", "--jvm-arg=-Xms1024m",
+        ]);
+    }
+
+    #[test]
+    fn v4_keeps_global_work_dir_and_one_jvm_string() {
+        assert_eq!(args_for(PmcCli::V4), [
+            "--main-dir", "Minecraft", "--work-dir", "My Pack", "start",
+            "--jvm-args", "-Xmx2048m -Xms1024m",
+        ]);
+    }
+}

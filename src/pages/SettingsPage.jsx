@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect } from 'react';
 import { useTranslation } from '../i18n';
 import { applyAccent, applyTheme, listenSystemTheme, applyUiScale } from '../App';
 import { getSetting, setSetting } from '../utils/settings';
@@ -6,6 +6,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { CheckCircle2, XCircle, Download, Loader2, Info, ExternalLink, TriangleAlert } from 'lucide-react';
 import { openUrl } from '@tauri-apps/plugin-opener';
+import { version } from '../../package.json';
 
 function darkenHex(hex, amount = 40) {
   const r = Math.max(0, parseInt(hex.slice(1,3), 16) - amount);
@@ -55,7 +56,6 @@ export default function SettingsPage() {
   const [pmcStage, setPmcStage] = useState('');
   const [pmcPercent, setPmcPercent] = useState(0);
   const [pmcError, setPmcError] = useState('');
-  const unlistenRef = useRef(null);
 
   // Load settings from persistent store on mount
   useEffect(() => {
@@ -105,36 +105,21 @@ export default function SettingsPage() {
     setPmcError('');
     setPmcStage('');
     setPmcPercent(0);
-    const unlisten = await listen('pmc-install-progress', ({ payload }) => {
-      if (payload.stage) setPmcStage(payload.stage);
-      if (payload.percent !== undefined) setPmcPercent(payload.percent);
-      if (payload.done) {
-        setPmcInstalling(false);
-        setPmcReady(true);
-      }
-      if (payload.error) {
-        setPmcError(payload.error);
-        setPmcInstalling(false);
-      }
-    });
-    unlistenRef.current = unlisten;
-
+    let unlisten;
     try {
+      unlisten = await listen('pmc-setup-progress', ({ payload }) => {
+        setPmcStage(payload.stage);
+        setPmcPercent(payload.percent);
+      });
       await invoke('setup_portablemc');
+      setPmcReady(true);
     } catch (err) {
       setPmcError(String(err));
+    } finally {
+      unlisten?.();
       setPmcInstalling(false);
     }
   }
-
-  // Cleanup PortableMC listener on unmount
-  useEffect(() => {
-    return () => {
-      if (unlistenRef.current) {
-        unlistenRef.current.then(fn => fn());
-      }
-    };
-  }, []);
 
   // Extract primary hex from stored accent value (single hex or 'pair:hex1:hex2')
   function accentPrimary(value) {
@@ -663,7 +648,7 @@ export default function SettingsPage() {
             <div style={{ borderTop: '1px solid var(--border-color)', margin: '4px 0' }} />
             <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 13 }}>
               <span style={{ color: 'var(--text-muted)', minWidth: 100 }}>{t('aboutLauncher')}:</span>
-              <span style={{ color: 'var(--text-primary)' }}>{t('aboutVersion')} 0.9.0</span>
+              <span style={{ color: 'var(--text-primary)' }}>{t('aboutVersion')} {version}</span>
             </div>
             <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 13 }}>
               <span style={{ color: 'var(--text-muted)', minWidth: 100 }}>{t('aboutRepository')}:</span>

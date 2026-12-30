@@ -16,6 +16,8 @@ import React, {
   useState, useEffect, useRef, useCallback,
 } from 'react';
 import { listen } from '@tauri-apps/api/event';
+import { invoke } from '@tauri-apps/api/core';
+import { mergeLogs } from './utils/consoleSessions';
 import {
   Terminal, X, Minus, Maximize2, Minimize2,
   Copy, Check, Trash2, AlertCircle, AlertTriangle, Info,
@@ -32,14 +34,6 @@ function fmtTime(iso) {
     });
   } catch { return '??:??:??'; }
 }
-
-function nowLabel() {
-  return new Date().toLocaleTimeString([], {
-    hour: '2-digit', minute: '2-digit', second: '2-digit',
-  });
-}
-
-const MAX_PER_TAB = 10_000;
 
 // ─── Level config — uses CSS custom properties from the active theme ────────
 const LEVELS = {
@@ -304,6 +298,7 @@ export default function ConsoleApp() {
   const [activeId, setActiveId]       = useState(null);
   const [autoScroll, setAutoScroll]   = useState(true);
   const [copied, setCopied]           = useState(false);
+  const [historyError, setHistoryError] = useState('');
   const [refreshKey, setRefreshKey]   = useState(0); // bump to re-render on theme/accent change
   const scrollRef                     = useRef(null);
 
@@ -374,69 +369,45 @@ export default function ConsoleApp() {
 
   // ── Tauri event listeners ─────────────────────────────────────────────────
   useEffect(() => {
-    const unlistenLog = listen('game-log', ({ payload }) => {
-      const id = payload.launch_id;
-      setSessions(prev => {
-        const existing = prev[id];
-        const logs = existing?.logs ?? [];
-        const trimmed = logs.length >= MAX_PER_TAB
-          ? [...logs.slice(-MAX_PER_TAB + 1), payload]
-          : [...logs, payload];
-        return {
-          ...prev,
-          [id]: {
-            ...existing,
-            id,
-            launchId: id,
-            instanceId: payload.instance_id,
-            instanceName: payload.instance_name ?? payload.instance_id,
-            label: existing?.label ?? nowLabel(),
-            logs: trimmed,
-            running: existing?.running ?? true,
-            crashed: existing?.crashed ?? false,
-          },
-        };
-      });
-      setActiveId(prev => prev ?? id);
-    });
+    let disposed = false;
+    let pending = [];
+    let unlisten;
+    const seen = new Set();
 
-    const unlistenStart = listen('instance-started', ({ payload }) => {
-      const id = payload.launch_id;
-      setSessions(prev => {
-        if (prev[id]) {
-          return { ...prev, [id]: { ...prev[id], running: true, crashed: false } };
-        }
-        // New session entry before any logs
-        const newSession = {
-          id, launchId: id, instanceId: payload.instance_id, instanceName: payload.instance_name,
-          label: nowLabel(), logs: [], running: true, crashed: false,
-        };
-        setActiveId(cur => cur ?? id);
-        return { ...prev, [id]: newSession };
-      });
-    });
+    function receive(entries) {
+      if (disposed || !entries.length) return;
+      let focus;
+      for (const entry of entries) {
+        if (!seen.has(entry.launch_id) || entry.crashed) focus = entry.launch_id;
+        seen.add(entry.launch_id);
+      }
+      setSessions(prev => mergeLogs(prev, entries));
+      setActiveId(prev => focus ?? prev ?? entries[0].launch_id);
+    }
 
-    const unlistenStop = listen('instance-stopped', ({ payload }) => {
-      const id = payload.launch_id;
-      setSessions(prev => prev[id]
-        ? { ...prev, [id]: { ...prev[id], running: false } }
-        : prev
-      );
-    });
-
-    const unlistenCrash = listen('instance-crashed', ({ payload }) => {
-      const id = payload.launch_id;
-      setSessions(prev => prev[id]
-        ? { ...prev, [id]: { ...prev[id], crashed: true, running: false } }
-        : prev
-      );
-      setActiveId(id); // focus crashed tab
-    });
-
-    return () => {
-      [unlistenLog, unlistenStart, unlistenStop, unlistenCrash]
-        .forEach(p => p.then(f => f()));
-    };
+    async function subscribe() {
+      // A failing CLI can exit before the console WebView even exists.
+      // Subscribe first, then merge the snapshot with events received in flight.
+      try {
+        unlisten = await listen('game-log', ({ payload }) => {
+          if (pending) pending.push(payload);
+          else receive([payload]);
+        });
+      } catch (err) {
+        if (!disposed) setHistoryError(String(err));
+      }
+      if (disposed) { unlisten?.(); return; }
+      let history = {};
+      try {
+        history = await invoke('get_buffered_logs');
+      } catch (err) {
+        if (!disposed) setHistoryError(String(err));
+      }
+      receive(Object.values(history).flat().concat(pending).sort((a, b) => a.seq - b.seq));
+      pending = null;
+    }
+    subscribe();
+    return () => { disposed = true; unlisten?.(); };
   }, []);
 
   // ── Scroll management ─────────────────────────────────────────────────────
@@ -461,6 +432,7 @@ export default function ConsoleApp() {
 
   // ── Tab actions ───────────────────────────────────────────────────────────
   function closeTab(id) {
+    invoke('clear_buffered_logs', { launchId: id }).catch(err => setHistoryError(String(err)));
     setSessions(prev => {
       const next = { ...prev };
       delete next[id];
@@ -471,6 +443,7 @@ export default function ConsoleApp() {
   }
 
   function clearTab(id) {
+    invoke('clear_buffered_logs', { launchId: id }).catch(err => setHistoryError(String(err)));
     setSessions(prev => prev[id]
       ? { ...prev, [id]: { ...prev[id], logs: [] } }
       : prev
@@ -508,6 +481,9 @@ export default function ConsoleApp() {
     }}>
       {/* Custom title bar */}
       <TitleBar title={title} errorCount={errorCount} warnCount={warnCount} />
+      {historyError && <div role="alert" style={{ padding: 12, color: 'var(--red)' }}>
+        Console: {historyError}
+      </div>}
 
       {/* Tab strip */}
       {tabs.length > 0 && (
